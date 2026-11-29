@@ -9,6 +9,7 @@ import hashlib
 import logging
 import secrets
 from html import escape
+from urllib.parse import quote, unquote
 from contextlib import asynccontextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -19,6 +20,8 @@ from telegram import (
     Update,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
+    LabeledPrice,
     ReplyParameters,
     LinkPreviewOptions,
     BotCommand,
@@ -32,6 +35,7 @@ from telegram.ext import (
     CommandHandler,
     MessageHandler,
     CallbackQueryHandler,
+    PreCheckoutQueryHandler,
     ContextTypes,
     filters,
 )
@@ -57,6 +61,7 @@ ADMIN_CHAT_ID = _chat_id(os.environ.get("ADMIN_CHAT_ID") or "-5419016833")
 CHANNEL_ID = _chat_id(os.environ.get("CHANNEL_ID") or "@PodBladeBall3")
 # Группа для трейдов и продаж.
 TRADE_CHAT_ID = _chat_id(os.environ.get("TRADE_CHAT_ID") or "-1005896536179")  # Blade Ball Trade (@BladeBallTradde)
+TRADE_NAME = "@BladeBallTradde"   # как группа трейдов подписана в сообщениях
 
 SECRET = hashlib.sha256((os.environ.get("SECRET_KEY") or TOKEN).encode()).digest()
 WEBHOOK_SECRET = hashlib.sha256(b"webhook:" + SECRET).hexdigest()[:48]
@@ -64,6 +69,15 @@ WEBHOOK_SECRET = hashlib.sha256(b"webhook:" + SECRET).hexdigest()[:48]
 TITLE = "Blade Ball Anonymous"
 MAX_TEXT = 800          # лимит описания (подпись к фото в Telegram — максимум 1024)
 MIN_TEXT = 2
+MAX_PHOTOS = 4          # сколько скринов можно прикрепить к одному посту
+ALBUM_TAG = "https://t.me/s/album?ids="   # служебная ссылка: хранит ID скринов в заявке
+# VIP-пост за звёзды: публикуется сразу и N минут остаётся последним в канале —
+# остальные одобренные посты ждут в очереди.
+VIP_PRICE = 50                            # цена в Telegram Stars
+VIP_MINUTES = 15                          # сколько минут VIP-пост «держит» канал
+PAID_TAG = "https://t.me/s/paid?c="       # служебная ссылка: ID оплаты в заявке
+CHANNEL_SIZE = "1000+"                    # сколько подписчиков писать в описании VIP
+SUPPORT_CONTACT = "@haatching"            # куда писать по вопросам оплаты (/paysupport)
 COOLDOWN = 30           # секунд между заявками от одного человека
 SEP = "━━━━━━━━━━━━━━"
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
@@ -81,6 +95,9 @@ log = logging.getLogger("bot")
 tg = Application.builder().token(TOKEN).build()
 
 sessions = {}       # uid -> состояние формы
+album_tasks = {}    # (uid, media_group_id) -> задача сборки альбома
+post_queue = []     # одобренные посты, ждущие окончания VIP-окна
+quiet_until = 0.0   # до этого времени в канал не публикуется ничего, кроме VIP
 last_sent = {}      # uid -> время последней заявки
 processing = set()  # заявки, которые прямо сейчас модерируются
 channel_cache = {}
@@ -225,6 +242,8 @@ async def roblox_user(username):
 
 def report_body(d):
     body = "💬 <b>У тебя новое анонимное сообщение!</b>"
+    if d.get("vip"):
+        body = "⭐ <b>VIP-ПОСТ</b>\n" + body
     r = d["roblox"]
     if r:
         body += f"\n\n🎯 <b>Ник:</b> <a href=\"{r['profile']}\">{escape(r['name'])}</a>"
@@ -260,7 +279,7 @@ def body_of(d):
 async def start_report(uid):
     sessions[uid] = {
         "kind": "report", "step": "username",
-        "roblox": None, "text": None, "photo": None, "reply_to": None,
+        "roblox": None, "text": None, "photos": [], "reply_to": None,
     }
     await say(
         uid,
@@ -289,7 +308,7 @@ async def ask_text(uid, found=None):
 async def start_reply(uid, post_id):
     sessions[uid] = {
         "kind": "reply", "step": "text",
-        "roblox": None, "text": None, "photo": None, "reply_to": post_id,
+        "roblox": None, "text": None, "photos": [], "reply_to": post_id,
     }
     where = "на пост"
     ch = await get_channel()
@@ -310,7 +329,7 @@ async def start_trade(uid, username=None):
         contact = f"<a href=\"https://t.me/{username}\">@{escape(username)}</a>"
     sessions[uid] = {
         "kind": "trade", "step": "trade_type", "ttype": None,
-        "roblox": None, "text": None, "photo": None, "reply_to": None,
+        "roblox": None, "text": None, "photos": [], "reply_to": None,
         "contact": contact,
     }
     await say(
@@ -358,12 +377,13 @@ async def ask_contact(uid):
 async def trade_next(uid):
     # После описания/фото: контакт, затем превью.
     d = sessions[uid]
-    if not d["photo"] and d["step"] == "description":
+    if not d["photos"] and d["step"] == "description":
         sessions[uid]["step"] = "photo"
         await say(
             uid,
-            "📸 <b>Шаг 3/3 — скриншот</b>\n\n"
-            "Отправь скрин предмета/инвентаря или нажми «Пропустить».",
+            "📸 <b>Шаг 3/3 — скриншоты</b>\n\n"
+            f"Отправь до {MAX_PHOTOS} скринов предмета/инвентаря (можно альбомом) "
+            "или нажми «Пропустить».",
             kb([btn("⏭ Пропустить", "form:skip_photo")], CANCEL_ROW),
         )
         return
@@ -378,7 +398,8 @@ async def ask_photo(uid):
     await say(
         uid,
         "📸 <b>Шаг 3/3 — доказательства</b>\n\n"
-        "Отправь скриншот или нажми «Пропустить».",
+        f"Отправь до {MAX_PHOTOS} скриншотов (можно сразу альбомом) "
+        "или нажми «Пропустить».",
         kb([btn("⏭ Пропустить", "form:skip_photo")], CANCEL_ROW),
     )
 
@@ -386,20 +407,45 @@ async def ask_photo(uid):
 async def show_confirm(uid):
     d = sessions[uid]
     d["step"] = "confirm"
-    extra = "\n\n📸 <i>+ скриншот</i>" if d["photo"] else ""
+    n = len(d["photos"])
+    extra = f"\n\n📸 <i>+ скриншотов: {n}</i>" if n else ""
     await say(
         uid,
         "👀 <b>Так это будет выглядеть:</b>\n\n"
         f"{body_of(d)}{extra}\n\n"
         "Всё верно?",
-        kb(
-            [btn("✅ Отправить", "form:send")],
-            [btn("✏️ Заново", "form:restart"), btn("❌ Отмена", "form:cancel")],
-        ),
+        confirm_kb(d),
     )
 
 
-async def submit(uid):
+def confirm_kb(d):
+    rows = [[btn("✅ Отправить", "form:send")]]
+    if d["kind"] == "report":
+        rows.append([btn(f"⭐ VIP за {VIP_PRICE} ⭐ — {VIP_MINUTES} мин на вершине", "form:vip")])
+        rows.append([btn("❓ Что такое VIP", "form:vipinfo")])
+    rows.append([btn("✏️ Заново", "form:restart"), btn("❌ Отмена", "form:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def send_vip_invoice(uid):
+    d = sessions.get(uid)
+    if not d or d["step"] != "confirm" or d["kind"] != "report":
+        return
+    await tg.bot.send_invoice(
+        chat_id=uid,
+        title="⭐ VIP-пост",
+        description=(
+            f"Твой пост уйдёт в главную подслушку Blade Ball ({CHANNEL_SIZE} участников) "
+            f"сразу после проверки и {VIP_MINUTES} минут будет последним в канале — "
+            "остальные посты подождут. Отклонят — звёзды вернутся."
+        ),
+        payload=f"vip:{uid}:{int(time.time())}",
+        currency="XTR",
+        prices=[LabeledPrice("VIP-пост", VIP_PRICE)],
+    )
+
+
+async def submit(uid, paid_charge=None):
     d = sessions.get(uid)
     if not d or d["step"] != "confirm":
         return
@@ -409,7 +455,7 @@ async def submit(uid):
         return
 
     wait = COOLDOWN - (time.time() - last_sent.get(uid, 0))
-    if wait > 0:
+    if wait > 0 and not paid_charge:
         await say(
             uid,
             f"⏳ Слишком часто. Подожди {int(wait) + 1} сек. и нажми «✅ Отправить» ещё раз.",
@@ -425,7 +471,15 @@ async def submit(uid):
             header += f"\n↩️ Ответ на пост #{d['reply_to']}"
 
     if d["kind"] == "trade":
-        header = f"💰 <b>Новый трейд на модерацию</b>\n➡️ Пойдёт в {escape(str(TRADE_CHAT_ID))}"
+        header = f"💰 <b>Новый трейд на модерацию</b>\n➡️ Пойдёт в {TRADE_NAME}"
+
+    if paid_charge:
+        d["vip"] = True
+        header = (
+            f"⭐ <b>VIP-заявка — оплачено {VIP_PRICE} ⭐</b>\n"
+            f"<a href=\"{PAID_TAG}{quote(paid_charge, safe='')}\">💳 ID оплаты</a> · "
+            "при отклонении звёзды вернутся автоматически"
+        )
 
     full = f"{header}\n{SEP}\n\n{body_of(d)}"
     token = seal_uid(uid)
@@ -436,10 +490,29 @@ async def submit(uid):
     ])
 
     try:
-        if d["photo"]:
+        photos = d["photos"]
+        visible = len(re.sub(r"<[^>]+>", "", full))
+        if len(photos) == 1 and visible <= 1000:
             await tg.bot.send_photo(
-                ADMIN_CHAT_ID, d["photo"], caption=full,
+                ADMIN_CHAT_ID, photos[0], caption=full,
                 parse_mode=ParseMode.HTML, reply_markup=markup,
+            )
+        elif photos:
+            # Альбом нельзя отправить с кнопками, поэтому: сначала альбом,
+            # потом заявка с кнопками ответом на него. ID скринов спрятаны
+            # в служебной ссылке — так публикация работает даже после перезапуска.
+            if len(photos) == 1:
+                album = [await tg.bot.send_photo(ADMIN_CHAT_ID, photos[0])]
+            else:
+                album = await tg.bot.send_media_group(
+                    ADMIN_CHAT_ID, [InputMediaPhoto(p) for p in photos],
+                )
+            tag = f"<a href=\"{ALBUM_TAG}{'.'.join(photos)}\">📸 Скринов: {len(photos)}</a>"
+            full = f"{header}\n{tag}\n{SEP}\n\n{body_of(d)}"
+            await tg.bot.send_message(
+                ADMIN_CHAT_ID, full, parse_mode=ParseMode.HTML,
+                reply_markup=markup, link_preview_options=NO_PREVIEW,
+                reply_parameters=ReplyParameters(message_id=album[0].message_id),
             )
         else:
             await tg.bot.send_message(
@@ -453,6 +526,15 @@ async def submit(uid):
 
     sessions.pop(uid, None)
     last_sent[uid] = time.time()
+    if paid_charge:
+        await say(
+            uid,
+            "⭐ <b>Оплата прошла! VIP-заявка отправлена на проверку.</b>\n\n"
+            "Как только модератор её одобрит — пост выйдет в канал. "
+            "Если отклонят — звёзды вернутся.",
+            main_menu(),
+        )
+        return
     await say(
         uid,
         "✅ <b>Отправлено на проверку!</b>\n\n"
@@ -468,6 +550,46 @@ async def publish(src, reply_to, trade=False):
     html = src.caption_html if src.photo else src.text_html
     body = html.split(f"{SEP}\n\n", 1)[-1]
     rp = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True) if reply_to else None
+
+    album_ids = []
+    for ent in (src.entities or []):
+        if ent.url and ent.url.startswith(ALBUM_TAG):
+            album_ids = [x for x in ent.url[len(ALBUM_TAG):].split(".") if x]
+            break
+
+    if len(album_ids) == 1:
+        post = await tg.bot.send_photo(
+            target, album_ids[0], caption=body,
+            parse_mode=ParseMode.HTML, reply_parameters=rp,
+        )
+        full = body + (trade_footer() if trade else post_footer(post.message_id))
+        try:
+            await tg.bot.edit_message_caption(
+                chat_id=post.chat_id, message_id=post.message_id,
+                caption=full, parse_mode=ParseMode.HTML,
+            )
+        except TelegramError:
+            log.exception("Не удалось добавить ссылки к посту")
+        return post
+
+    if album_ids:
+        msgs = await tg.bot.send_media_group(
+            target,
+            [InputMediaPhoto(fid, caption=body if i == 0 else None,
+                             parse_mode=ParseMode.HTML if i == 0 else None)
+             for i, fid in enumerate(album_ids)],
+            reply_parameters=rp,
+        )
+        post = msgs[0]
+        full = body + (trade_footer() if trade else post_footer(post.message_id))
+        try:
+            await tg.bot.edit_message_caption(
+                chat_id=post.chat_id, message_id=post.message_id,
+                caption=full, parse_mode=ParseMode.HTML,
+            )
+        except TelegramError:
+            log.exception("Не удалось добавить ссылки к альбому")
+        return post
 
     if src.photo:
         post = await tg.bot.send_photo(
@@ -505,6 +627,71 @@ async def notify(uid, text, markup=None):
         pass  # человек мог заблокировать бота
 
 
+def find_tag(msg, prefix):
+    for ent in list(msg.entities or ()) + list(msg.caption_entities or ()):
+        if ent.url and ent.url.startswith(prefix):
+            return unquote(ent.url[len(prefix):])
+    return None
+
+
+def channel_busy():
+    return time.time() < quiet_until or bool(post_queue)
+
+
+def eta_minutes(paid):
+    # Примерно через сколько минут выйдет пост, если встанет в очередь сейчас.
+    wait = max(quiet_until - time.time(), 0)
+    paid_ahead = sum(1 for it in post_queue if it["paid"])
+    wait += paid_ahead * VIP_MINUTES * 60
+    return max(1, int(wait // 60) + 1)
+
+
+def enqueue(item):
+    if item["paid"]:
+        # VIP встаёт после других VIP, но перед обычными постами.
+        idx = next((i for i, it in enumerate(post_queue) if not it["paid"]), len(post_queue))
+        post_queue.insert(idx, item)
+    else:
+        post_queue.append(item)
+
+
+async def finish_publish(msg, post, who, uid, trade, paid):
+    global quiet_until
+    if paid and not trade:
+        quiet_until = time.time() + VIP_MINUTES * 60
+    link = message_link(post.chat, post.message_id)
+    try:
+        await msg.edit_reply_markup(InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"✅ Опубликовал(а) {who}", url=link)]
+        ]))
+    except TelegramError:
+        pass
+    if uid:
+        if trade:
+            text = "✅ <b>Твой трейд опубликован!</b>"
+        elif paid:
+            text = (f"⭐ <b>Твой VIP-пост опубликован!</b>\n\n"
+                    f"Его видит главная подслушка — {CHANNEL_SIZE} участников. "
+                    f"{VIP_MINUTES} минут он будет последним в канале.")
+        else:
+            text = "✅ <b>Твоя заявка опубликована!</b>"
+        await notify(uid, text, InlineKeyboardMarkup([[InlineKeyboardButton("👀 Посмотреть", url=link)]]))
+
+
+async def queue_worker():
+    # Публикует посты из очереди, когда закончилось VIP-окно.
+    while True:
+        await asyncio.sleep(5)
+        if not post_queue or time.time() < quiet_until:
+            continue
+        item = post_queue.pop(0)
+        try:
+            post = await publish(item["msg"], item["reply_to"])
+            await finish_publish(item["msg"], post, item["who"], item["uid"], False, item["paid"])
+        except Exception:
+            log.exception("Не удалось опубликовать пост из очереди")
+
+
 async def moderate(q, action, reply_to, token, trade=False):
     msg = q.message
     if ADMIN_CHAT_ID is None or msg.chat.id != ADMIN_CHAT_ID:
@@ -520,11 +707,37 @@ async def moderate(q, action, reply_to, token, trade=False):
     try:
         who = q.from_user.first_name or "модератор"
         uid = open_uid(token)
+        charge = find_tag(msg, PAID_TAG)
+        paid = bool(charge)
 
-        if action == "ok":
+        if action in ("ok", "now"):
             if not (TRADE_CHAT_ID if trade else CHANNEL_ID):
                 await q.answer("Куда публиковать — не настроено.", show_alert=True)
                 return
+
+            # «Опубликовать сейчас» для поста из очереди — убираем его из очереди.
+            if action == "now":
+                post_queue[:] = [it for it in post_queue
+                                 if (it["msg"].chat.id, it["msg"].message_id) != key]
+
+            # Пока идёт VIP-окно — пост в канал встаёт в очередь.
+            if action == "ok" and not trade and channel_busy():
+                mins = eta_minutes(paid)
+                enqueue({"msg": msg, "reply_to": reply_to, "uid": uid, "who": who, "paid": paid})
+                rt = reply_to or 0
+                await msg.edit_reply_markup(kb([
+                    btn(f"⏳ В очереди ({who}) · опубликовать сейчас", f"mod:now:{rt}:{token}")
+                ]))
+                await q.answer(f"Сейчас идёт VIP — пост выйдет примерно через {mins} мин.")
+                if uid:
+                    await notify(
+                        uid,
+                        "✅ <b>Твоя заявка принята!</b>\n\n"
+                        "Сейчас в канале VIP-пост, поэтому твой будет опубликован "
+                        f"примерно через {mins} мин. Я напишу, когда он выйдет.",
+                    )
+                return
+
             try:
                 post = await publish(msg, reply_to, trade)
             except TelegramError as e:
@@ -532,35 +745,37 @@ async def moderate(q, action, reply_to, token, trade=False):
                 await q.answer(f"Ошибка публикации: {e.message}", show_alert=True)
                 return
 
-            link = message_link(post.chat, post.message_id)
-            await msg.edit_reply_markup(InlineKeyboardMarkup([
-                [InlineKeyboardButton(f"✅ Опубликовал(а) {who}", url=link)]
-            ]))
+            await finish_publish(msg, post, who, uid, trade, paid)
             await q.answer("Опубликовано ✅")
-            if uid:
-                await notify(
-                    uid,
-                    "✅ <b>Твой трейд опубликован!</b>" if trade else "✅ <b>Твоя заявка опубликована!</b>",
-                    InlineKeyboardMarkup([[InlineKeyboardButton("👀 Посмотреть", url=link)]]),
-                )
 
         elif action == "no":
-            await msg.edit_reply_markup(kb([btn(f"❌ Отклонил(а) {who}", "noop")]))
-            await q.answer("Отклонено")
+            post_queue[:] = [it for it in post_queue
+                             if (it["msg"].chat.id, it["msg"].message_id) != key]
+            refunded = False
+            if paid and uid:
+                try:
+                    await tg.bot.refund_star_payment(uid, charge)
+                    refunded = True
+                except TelegramError as e:
+                    log.exception("Не удалось вернуть звёзды")
+                    await q.answer(f"Отклонено, но звёзды вернуть не удалось: {e.message}",
+                                   show_alert=True)
+            label = f"❌ Отклонил(а) {who}" + (" · ⭐ возвращены" if refunded else "")
+            await msg.edit_reply_markup(kb([btn(label, "noop")]))
+            if not (paid and not refunded):
+                await q.answer("Отклонено")
             if uid:
-                await notify(
-                    uid,
-                    (
-                        "❌ <b>Трейд не прошёл модерацию.</b>\n\n"
-                        "Проверь, что понятно написано, что отдаёшь/продаёшь и что хочешь, "
-                        "и попробуй ещё раз."
-                    ) if trade else (
-                        "❌ <b>Заявка не прошла модерацию.</b>\n\n"
-                        "Проверь, что указан правильный ник и подробно описано, что случилось, "
-                        "и попробуй ещё раз."
-                    ),
-                    main_menu(),
-                )
+                if trade:
+                    text = ("❌ <b>Трейд не прошёл модерацию.</b>\n\n"
+                            "Проверь, что понятно написано, что отдаёшь/продаёшь и что хочешь, "
+                            "и попробуй ещё раз.")
+                else:
+                    text = ("❌ <b>Заявка не прошла модерацию.</b>\n\n"
+                            "Проверь, что указан правильный ник и подробно описано, что случилось, "
+                            "и попробуй ещё раз.")
+                if refunded:
+                    text += f"\n\n⭐ {VIP_PRICE} звёзд возвращены тебе."
+                await notify(uid, text, main_menu())
         else:
             await q.answer()
     finally:
@@ -631,7 +846,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = q.from_user.id
 
     # Убираем кнопки с нажатого сообщения, чтобы не жали по старым.
-    if data in ("form:skip_nick", "form:skip_photo", "form:send", "form:restart", "form:cancel") \
+    if data in ("form:skip_nick", "form:skip_photo", "form:photos_done", "form:send",
+                "form:restart", "form:cancel") \
             or data.startswith("trade:"):
         try:
             await q.edit_message_reply_markup(None)
@@ -657,9 +873,13 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "ℹ️ <b>Как это работает</b>\n\n"
             "1. Указываешь ник игрока в Roblox (можно пропустить)\n"
             "2. Пишешь сообщение\n"
-            "3. По желанию — скриншот\n"
+            f"3. По желанию — до {MAX_PHOTOS} скриншотов\n"
             "4. Заявку проверяет модератор\n"
             "5. Если одобрят — она появится в канале\n\n"
+            f"⭐ <b>VIP-пост</b> — за {VIP_PRICE} звёзд твой пост уйдёт в главную подслушку "
+            f"({CHANNEL_SIZE} участников) сразу после проверки и {VIP_MINUTES} минут "
+            "будет последним в канале. "
+            "Отклонят — звёзды вернутся.\n\n"
             "💰 <b>Трейд / Продажа</b> — выбираешь тип, описываешь предмет, "
             "по желанию скрин. После проверки пост выйдет в группе трейдов "
             "вместе с твоим контактом (это не анонимно).\n\n"
@@ -684,8 +904,30 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 await show_confirm(uid)
 
+    elif data == "form:photos_done":
+        d = sessions.get(uid)
+        if d and d["step"] == "photo" and d["photos"]:
+            await photos_done(uid)
+
     elif data == "form:send":
         await submit(uid)
+
+    elif data == "form:vip":
+        await send_vip_invoice(uid)
+
+    elif data == "form:vipinfo":
+        await say(
+            uid,
+            "⭐ <b>VIP-пост</b>\n\n"
+            f"📢 Пост уйдёт в <b>главную подслушку Blade Ball</b> — "
+            f"<b>{CHANNEL_SIZE} участников</b>.\n"
+            f"⏱ После проверки он выходит <b>сразу</b> и <b>{VIP_MINUTES} минут</b> "
+            "остаётся последним в канале — другие посты ждут, пока его все прочитают.\n"
+            "🏷 Пост отмечен значком «⭐ VIP-ПОСТ».\n"
+            "🕶 Всё так же анонимно.\n"
+            f"↩️ Если модератор отклонит — {VIP_PRICE} ⭐ вернутся автоматически.\n\n"
+            f"Цена: <b>{VIP_PRICE} ⭐</b>",
+        )
 
     elif data == "form:restart":
         d = sessions.get(uid)
@@ -778,82 +1020,166 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         d["text"] = text
-        if d["kind"] == "report" and not d["photo"]:
+        if d["kind"] == "report" and not d["photos"]:
             await ask_photo(uid)
         else:
             await show_confirm(uid)
 
     elif step == "photo":
-        await say(
-            uid,
-            "📸 Жду скриншот. Если его нет — нажми «Пропустить».",
-            kb([btn("⏭ Пропустить", "form:skip_photo")], CANCEL_ROW),
-        )
+        if d["photos"]:
+            await say(
+                uid,
+                f"📸 Скринов: {len(d['photos'])}/{MAX_PHOTOS}. Отправь ещё или нажми «Готово».",
+                kb([btn("✅ Готово", "form:photos_done")], CANCEL_ROW),
+            )
+        else:
+            await say(
+                uid,
+                "📸 Жду скриншот. Если его нет — нажми «Пропустить».",
+                kb([btn("⏭ Пропустить", "form:skip_photo")], CANCEL_ROW),
+            )
 
     elif step == "confirm":
-        await say(
-            uid,
-            "Нажми «✅ Отправить» или «✏️ Заново».",
-            kb(
-                [btn("✅ Отправить", "form:send")],
-                [btn("✏️ Заново", "form:restart"), btn("❌ Отмена", "form:cancel")],
-            ),
-        )
+        await say(uid, "Нажми «✅ Отправить» или «✏️ Заново».", confirm_kb(d))
+
+
+async def photos_done(uid):
+    d = sessions[uid]
+    if d["kind"] == "trade":
+        d["step"] = "photo_done"
+        await trade_next(uid)
+    else:
+        await show_confirm(uid)
+
+
+async def after_photos(uid):
+    # Вызывается после одиночного фото или когда весь альбом догрузился.
+    d = sessions.get(uid)
+    if not d:
+        return
+    cap = d.pop("pending_caption", None)
+    over = d.pop("overflow", False)
+    min_len = 3 if d["kind"] == "trade" else (MIN_TEXT if d["kind"] == "report" else 1)
+    if cap and len(cap) >= min_len and not d["text"]:
+        d["text"] = cap
+
+    n = len(d["photos"])
+    note = f"\n⚠️ Максимум {MAX_PHOTOS} скрина, лишние не добавлены." if over else ""
+
+    if not d["text"] and d["kind"] != "reply":
+        d["step"] = "description"
+        what = "что отдаёшь/продаёшь" if d["kind"] == "trade" else "текст сообщения"
+        await say(uid, f"📸 Скринов: {n}/{MAX_PHOTOS}.{note}\nТеперь напиши {what}.", kb(CANCEL_ROW))
+        return
+
+    if n >= MAX_PHOTOS:
+        if note:
+            await say(uid, note.strip())
+        await photos_done(uid)
+        return
+
+    d["step"] = "photo"
+    await say(
+        uid,
+        f"📸 Добавлено скринов: {n}/{MAX_PHOTOS}.{note}\n"
+        "Отправь ещё или нажми «Готово».",
+        kb([btn("✅ Готово", "form:photos_done")], CANCEL_ROW),
+    )
+
+
+async def _album_done(uid, key):
+    # Telegram присылает альбом по одному фото — ждём, пока придут все.
+    await asyncio.sleep(1.5)
+    album_tasks.pop(key, None)
+    try:
+        await after_photos(uid)
+    except Exception:
+        log.exception("Ошибка обработки альбома")
 
 
 async def on_private_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    photo = update.message.photo[-1].file_id
-    caption = (update.message.caption or "").strip()
+    msg = update.message
+    photo = msg.photo[-1].file_id
+    caption = (msg.caption or "").strip()
     d = sessions.get(uid)
 
     if not d:
         await say(uid, "Чтобы отправить скриншот, сначала нажми «Написать анонимно» 👇", main_menu())
         return
 
+    if d["step"] == "trade_type":
+        await say(uid, "Сначала выбери тип кнопкой 👆")
+        return
+    if d["step"] == "contact":
+        await say(uid, "Сейчас нужен текст — напиши контакт 🙂", kb(CANCEL_ROW))
+        return
+
     if caption and len(caption) > MAX_TEXT:
         await say(uid, f"❌ Подпись слишком длинная: {len(caption)}/{MAX_TEXT}.", kb(CANCEL_ROW))
-        return
-
-    if d["kind"] == "reply":
-        d["photo"] = photo
-        if caption:
-            d["text"] = caption
-        await show_confirm(uid)
-        return
-
-    if d["kind"] == "trade":
-        if d["step"] == "trade_type":
-            await say(uid, "Сначала выбери тип кнопкой 👆")
-            return
-        if d["step"] not in ("description", "photo", "confirm"):
-            await say(uid, "Сейчас нужен текст 🙂", kb(CANCEL_ROW))
-            return
-        d["photo"] = photo
-        if caption and len(caption) >= 3:
-            d["text"] = caption
-        if not d["text"]:
-            d["step"] = "description"
-            await say(uid, "📸 Скрин сохранил! Теперь напиши, что отдаёшь/продаёшь.", kb(CANCEL_ROW))
-            return
-        d["step"] = "photo_done"
-        await trade_next(uid)
         return
 
     if d["step"] == "username":
         d["step"] = "description"   # ник пропущен
 
-    d["photo"] = photo
+    if caption:
+        d["pending_caption"] = caption
+    if len(d["photos"]) < MAX_PHOTOS:
+        d["photos"].append(photo)
+    else:
+        d["overflow"] = True
 
-    if d["step"] == "description":
-        if len(caption) >= MIN_TEXT:
-            d["text"] = caption
-            await show_confirm(uid)
-        else:
-            await say(uid, "📸 Скриншот сохранил! Теперь напиши текст сообщения.", kb(CANCEL_ROW))
+    gid = msg.media_group_id
+    if gid:
+        key = (uid, gid)
+        if key not in album_tasks:
+            album_tasks[key] = asyncio.create_task(_album_done(uid, key))
         return
 
-    await show_confirm(uid)
+    await after_photos(uid)
+
+
+async def on_precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.pre_checkout_query
+    uid = q.from_user.id
+    d = sessions.get(uid)
+    ok = (
+        q.invoice_payload.startswith(f"vip:{uid}:")
+        and q.currency == "XTR"
+        and q.total_amount == VIP_PRICE
+        and d is not None and d["step"] == "confirm" and d["kind"] == "report"
+    )
+    if ok:
+        await q.answer(ok=True)
+    else:
+        await q.answer(ok=False, error_message="Заявка устарела. Заполни её заново и попробуй ещё раз.")
+
+
+async def on_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    pay = update.message.successful_payment
+    charge = pay.telegram_payment_charge_id
+    d = sessions.get(uid)
+    if not d or d["step"] != "confirm":
+        # Заявка потерялась (например, бот перезапустился) — возвращаем звёзды.
+        try:
+            await tg.bot.refund_star_payment(uid, charge)
+            await say(uid, "⚠️ Заявка потерялась, звёзды возвращены. Заполни её заново 🙏", main_menu())
+        except TelegramError:
+            log.exception("Не удалось вернуть звёзды")
+            await say(uid, f"⚠️ Что-то пошло не так. Напиши {SUPPORT_CONTACT} — вернём звёзды.")
+        return
+    await submit(uid, paid_charge=charge)
+
+
+async def cmd_paysupport(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await say(
+        update.effective_user.id,
+        "💳 <b>Поддержка по оплате</b>\n\n"
+        f"⭐ VIP-пост стоит {VIP_PRICE} звёзд. Если модератор отклоняет VIP-пост, "
+        "звёзды возвращаются автоматически.\n\n"
+        f"Если что-то пошло не так — напиши {SUPPORT_CONTACT}.",
+    )
 
 
 async def on_private_other(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -980,7 +1306,9 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "⚙️ <b>Статус</b>\n\n"
         f"Группа модерации: <code>{ADMIN_CHAT_ID or 'не задана'}</code>\n"
         f"Канал: {escape(ch.title) if ch else 'не задан'}\n"
-        f"Группа трейдов: {escape(str(TRADE_CHAT_ID))}\n"
+        f"Группа трейдов: {TRADE_NAME} (<code>{TRADE_CHAT_ID}</code>)\n"
+        f"VIP-окно: {('ещё ' + str(int((quiet_until - time.time()) // 60) + 1) + ' мин') if time.time() < quiet_until else 'нет'}"
+        f" · в очереди постов: {len(post_queue)}\n"
         f"Ссылка на форму: {deep_link('report')}\n"
         f"Ссылка на трейд: {deep_link('trade')}",
         parse_mode=ParseMode.HTML,
@@ -1005,7 +1333,10 @@ tg.add_handler(CommandHandler("setup", cmd_setup, filters=GROUPS))
 tg.add_handler(CommandHandler("setchannel", cmd_setchannel, filters=GROUPS))
 tg.add_handler(CommandHandler("post", cmd_post, filters=GROUPS))
 tg.add_handler(CommandHandler("status", cmd_status, filters=GROUPS))
+tg.add_handler(CommandHandler("paysupport", cmd_paysupport, filters=PRIVATE))
 tg.add_handler(CallbackQueryHandler(on_button))
+tg.add_handler(PreCheckoutQueryHandler(on_precheckout))
+tg.add_handler(MessageHandler(PRIVATE & filters.SUCCESSFUL_PAYMENT, on_payment))
 tg.add_handler(MessageHandler(PRIVATE & filters.PHOTO, on_private_photo))
 tg.add_handler(MessageHandler(PRIVATE & filters.TEXT & ~filters.COMMAND, on_private_text))
 tg.add_handler(MessageHandler(PRIVATE & ~filters.COMMAND, on_private_other))
@@ -1018,6 +1349,7 @@ async def setup_bot_profile():
             [
                 BotCommand("report", "Написать анонимно"),
                 BotCommand("trade", "Трейд / Продажа"),
+                BotCommand("paysupport", "Помощь по оплате звёздами"),
                 BotCommand("cancel", "Отменить"),
             ],
             scope=BotCommandScopeAllPrivateChats(),
@@ -1052,7 +1384,7 @@ async def keep_alive():
     async with httpx.AsyncClient(timeout=30) as client:
         while True:
             await asyncio.sleep(600)
-            if not is_daytime():
+            if not is_daytime() and not channel_busy():
                 continue
             try:
                 await client.get(f"{WEBHOOK_URL}/")
@@ -1068,12 +1400,14 @@ async def lifespan(_: FastAPI):
         await tg.bot.set_webhook(
             url=f"{WEBHOOK_URL}/telegram",
             secret_token=WEBHOOK_SECRET,
-            allowed_updates=["message", "callback_query"],
+            allowed_updates=["message", "callback_query", "pre_checkout_query"],
         )
     await tg.start()
     pinger = asyncio.create_task(keep_alive())
+    worker = asyncio.create_task(queue_worker())
     yield
     pinger.cancel()
+    worker.cancel()
     await tg.stop()
     await tg.shutdown()
 
