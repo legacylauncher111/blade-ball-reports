@@ -55,6 +55,8 @@ def _chat_id(value):
 # чтобы НЕ слетали после перезапуска/сна Render.
 ADMIN_CHAT_ID = _chat_id(os.environ.get("ADMIN_CHAT_ID") or "-5419016833")
 CHANNEL_ID = _chat_id(os.environ.get("CHANNEL_ID") or "@PodBladeBall3")
+# Группа для трейдов и продаж.
+TRADE_CHAT_ID = _chat_id(os.environ.get("TRADE_CHAT_ID") or "-1005896536179")  # Blade Ball Trade (@BladeBallTradde)
 
 SECRET = hashlib.sha256((os.environ.get("SECRET_KEY") or TOKEN).encode()).digest()
 WEBHOOK_SECRET = hashlib.sha256(b"webhook:" + SECRET).hexdigest()[:48]
@@ -123,6 +125,7 @@ CANCEL_ROW = [btn("❌ Отмена", "form:cancel")]
 def main_menu():
     return kb(
         [btn("✍️ Написать анонимно", "form:report")],
+        [btn("💰 Трейд / Продажа", "form:trade")],
         [btn("ℹ️ Как это работает", "form:info")],
     )
 
@@ -138,6 +141,20 @@ def post_footer(post_id):
         f"✍️ Написать анонимно — <a href=\"{deep_link('report')}\">@{tg.bot.username}</a>\n"
         f"💬 <a href=\"{deep_link(f'reply_{post_id}')}\">Ответить анонимно</a>"
     )
+
+
+def trade_footer():
+    return (
+        "\n\n"
+        f"💰 Выставить свой трейд — <a href=\"{deep_link('trade')}\">@{tg.bot.username}</a>"
+    )
+
+
+TRADE_TYPES = {
+    "trade": "🔄 <b>ТРЕЙД</b>",
+    "sell": "💰 <b>ПРОДАМ</b>",
+    "buy": "🛒 <b>КУПЛЮ</b>",
+}
 
 
 # ─────────────────────────── ХЕЛПЕРЫ ───────────────────────────
@@ -223,7 +240,18 @@ def reply_body(d):
     return body
 
 
+def trade_body(d):
+    body = TRADE_TYPES.get(d["ttype"], TRADE_TYPES["trade"])
+    if d["text"]:
+        body += f"\n\n<blockquote>{escape(d['text'])}</blockquote>"
+    if d["contact"]:
+        body += f"\n\n📩 <b>Связь:</b> {d['contact']}"
+    return body
+
+
 def body_of(d):
+    if d["kind"] == "trade":
+        return trade_body(d)
     return report_body(d) if d["kind"] == "report" else reply_body(d)
 
 
@@ -274,6 +302,75 @@ async def start_reply(uid, post_id):
         "Перед публикацией его проверит модератор.",
         kb(CANCEL_ROW),
     )
+
+
+async def start_trade(uid, username=None):
+    contact = None
+    if username:
+        contact = f"<a href=\"https://t.me/{username}\">@{escape(username)}</a>"
+    sessions[uid] = {
+        "kind": "trade", "step": "trade_type", "ttype": None,
+        "roblox": None, "text": None, "photo": None, "reply_to": None,
+        "contact": contact,
+    }
+    await say(
+        uid,
+        "💰 <b>Трейд / Продажа — шаг 1/3</b>\n\n"
+        "Что хочешь сделать?\n\n"
+        "⚠️ <i>Это НЕ анонимно: в посте будет твой контакт, "
+        "чтобы с тобой могли связаться.</i>",
+        kb(
+            [btn("🔄 Трейд", "trade:trade")],
+            [btn("💰 Продам", "trade:sell"), btn("🛒 Куплю", "trade:buy")],
+            CANCEL_ROW,
+        ),
+    )
+
+
+async def ask_trade_text(uid):
+    d = sessions[uid]
+    d["step"] = "description"
+    hints = {
+        "trade": "Что отдаёшь и что хочешь взамен.\n<i>Например: Отдам Frozen Scythe, ищу Dragon Sword</i>",
+        "sell": "Что продаёшь и за сколько.\n<i>Например: Продам Frozen Scythe — 500₽ / 2000 R$</i>",
+        "buy": "Что ищешь и сколько готов дать.\n<i>Например: Куплю Dragon Sword до 300₽</i>",
+    }
+    await say(
+        uid,
+        "✍️ <b>Шаг 2/3 — описание</b>\n\n"
+        f"{hints.get(d['ttype'], hints['trade'])}\n\n"
+        "Можно сразу отправить скриншот с подписью.",
+        kb(CANCEL_ROW),
+    )
+
+
+async def ask_contact(uid):
+    sessions[uid]["step"] = "contact"
+    await say(
+        uid,
+        "📩 <b>Как с тобой связаться?</b>\n\n"
+        "У тебя нет @username в Telegram, поэтому напиши контакт сам:\n"
+        "ник в Roblox, Discord или другой способ.",
+        kb(CANCEL_ROW),
+    )
+
+
+async def trade_next(uid):
+    # После описания/фото: контакт, затем превью.
+    d = sessions[uid]
+    if not d["photo"] and d["step"] == "description":
+        sessions[uid]["step"] = "photo"
+        await say(
+            uid,
+            "📸 <b>Шаг 3/3 — скриншот</b>\n\n"
+            "Отправь скрин предмета/инвентаря или нажми «Пропустить».",
+            kb([btn("⏭ Пропустить", "form:skip_photo")], CANCEL_ROW),
+        )
+        return
+    if not d["contact"]:
+        await ask_contact(uid)
+        return
+    await show_confirm(uid)
 
 
 async def ask_photo(uid):
@@ -327,9 +424,12 @@ async def submit(uid):
         else:
             header += f"\n↩️ Ответ на пост #{d['reply_to']}"
 
+    if d["kind"] == "trade":
+        header = f"💰 <b>Новый трейд на модерацию</b>\n➡️ Пойдёт в {escape(str(TRADE_CHAT_ID))}"
+
     full = f"{header}\n{SEP}\n\n{body_of(d)}"
     token = seal_uid(uid)
-    rt = d["reply_to"] or 0
+    rt = "t" if d["kind"] == "trade" else (d["reply_to"] or 0)
     markup = kb([
         btn("✅ Опубликовать", f"mod:ok:{rt}:{token}"),
         btn("❌ Отклонить", f"mod:no:{rt}:{token}"),
@@ -363,24 +463,25 @@ async def submit(uid):
 
 # ─────────────────────────── МОДЕРАЦИЯ ───────────────────────────
 
-async def publish(src, reply_to):
+async def publish(src, reply_to, trade=False):
+    target = TRADE_CHAT_ID if trade else CHANNEL_ID
     html = src.caption_html if src.photo else src.text_html
     body = html.split(f"{SEP}\n\n", 1)[-1]
     rp = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True) if reply_to else None
 
     if src.photo:
         post = await tg.bot.send_photo(
-            CHANNEL_ID, src.photo[-1].file_id, caption=body,
+            target, src.photo[-1].file_id, caption=body,
             parse_mode=ParseMode.HTML, reply_parameters=rp,
         )
     else:
         post = await tg.bot.send_message(
-            CHANNEL_ID, body, parse_mode=ParseMode.HTML,
+            target, body, parse_mode=ParseMode.HTML,
             reply_parameters=rp, link_preview_options=NO_PREVIEW,
         )
 
     # Ссылка «Ответить анонимно» знает номер поста только после отправки.
-    full = body + post_footer(post.message_id)
+    full = body + (trade_footer() if trade else post_footer(post.message_id))
     try:
         if src.photo:
             await tg.bot.edit_message_caption(
@@ -404,7 +505,7 @@ async def notify(uid, text, markup=None):
         pass  # человек мог заблокировать бота
 
 
-async def moderate(q, action, reply_to, token):
+async def moderate(q, action, reply_to, token, trade=False):
     msg = q.message
     if ADMIN_CHAT_ID is None or msg.chat.id != ADMIN_CHAT_ID:
         await q.answer("Нет доступа.", show_alert=True)
@@ -421,11 +522,11 @@ async def moderate(q, action, reply_to, token):
         uid = open_uid(token)
 
         if action == "ok":
-            if not CHANNEL_ID:
-                await q.answer("Канал не настроен: /setchannel @канал", show_alert=True)
+            if not (TRADE_CHAT_ID if trade else CHANNEL_ID):
+                await q.answer("Куда публиковать — не настроено.", show_alert=True)
                 return
             try:
-                post = await publish(msg, reply_to)
+                post = await publish(msg, reply_to, trade)
             except TelegramError as e:
                 log.exception("Ошибка публикации")
                 await q.answer(f"Ошибка публикации: {e.message}", show_alert=True)
@@ -439,7 +540,7 @@ async def moderate(q, action, reply_to, token):
             if uid:
                 await notify(
                     uid,
-                    "✅ <b>Твоя заявка опубликована!</b>",
+                    "✅ <b>Твой трейд опубликован!</b>" if trade else "✅ <b>Твоя заявка опубликована!</b>",
                     InlineKeyboardMarkup([[InlineKeyboardButton("👀 Посмотреть", url=link)]]),
                 )
 
@@ -449,9 +550,15 @@ async def moderate(q, action, reply_to, token):
             if uid:
                 await notify(
                     uid,
-                    "❌ <b>Заявка не прошла модерацию.</b>\n\n"
-                    "Проверь, что указан правильный ник и подробно описано, что случилось, "
-                    "и попробуй ещё раз.",
+                    (
+                        "❌ <b>Трейд не прошёл модерацию.</b>\n\n"
+                        "Проверь, что понятно написано, что отдаёшь/продаёшь и что хочешь, "
+                        "и попробуй ещё раз."
+                    ) if trade else (
+                        "❌ <b>Заявка не прошла модерацию.</b>\n\n"
+                        "Проверь, что указан правильный ник и подробно описано, что случилось, "
+                        "и попробуй ещё раз."
+                    ),
                     main_menu(),
                 )
         else:
@@ -470,6 +577,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if arg == "report":
         await start_report(uid)
         return
+    if arg == "trade":
+        await start_trade(uid, update.effective_user.username)
+        return
     if arg.startswith("reply_") and arg[6:].isdigit():
         await start_reply(uid, int(arg[6:]))
         return
@@ -478,14 +588,18 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await say(
         uid,
         f"👋 <b>{TITLE}</b>\n\n"
-        "Здесь можно анонимно написать в подслушку.\n"
-        "Никто — ни модераторы, ни канал — не увидит, кто отправил.",
+        "✍️ Анонимно написать в подслушку — никто не увидит, кто отправил.\n"
+        "💰 Выставить трейд или продажу в группу трейдов.",
         main_menu(),
     )
 
 
 async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await start_report(update.effective_user.id)
+
+
+async def cmd_trade(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await start_trade(update.effective_user.id, update.effective_user.username)
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -507,14 +621,18 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer()
             return
         _, action, rt, token = parts
-        await moderate(q, action, int(rt) if rt.isdigit() else 0, token)
+        if rt == "t":
+            await moderate(q, action, 0, token, trade=True)
+        else:
+            await moderate(q, action, int(rt) if rt.isdigit() else 0, token)
         return
 
     await q.answer()
     uid = q.from_user.id
 
     # Убираем кнопки с нажатого сообщения, чтобы не жали по старым.
-    if data in ("form:skip_nick", "form:skip_photo", "form:send", "form:restart", "form:cancel"):
+    if data in ("form:skip_nick", "form:skip_photo", "form:send", "form:restart", "form:cancel") \
+            or data.startswith("trade:"):
         try:
             await q.edit_message_reply_markup(None)
         except TelegramError:
@@ -522,6 +640,16 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "form:report":
         await start_report(uid)
+
+    elif data == "form:trade":
+        await start_trade(uid, q.from_user.username)
+
+    elif data.startswith("trade:"):
+        d = sessions.get(uid)
+        ttype = data.split(":", 1)[1]
+        if d and d["kind"] == "trade" and d["step"] == "trade_type" and ttype in TRADE_TYPES:
+            d["ttype"] = ttype
+            await ask_trade_text(uid)
 
     elif data == "form:info":
         await say(
@@ -532,6 +660,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "3. По желанию — скриншот\n"
             "4. Заявку проверяет модератор\n"
             "5. Если одобрят — она появится в канале\n\n"
+            "💰 <b>Трейд / Продажа</b> — выбираешь тип, описываешь предмет, "
+            "по желанию скрин. После проверки пост выйдет в группе трейдов "
+            "вместе с твоим контактом (это не анонимно).\n\n"
             "🕶 Твоё имя никто не увидит.\n"
             "Под каждым постом есть ссылки «Написать анонимно» и "
             "«Ответить анонимно» — по ним бот сразу открывается с формой.",
@@ -547,7 +678,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "form:skip_photo":
         d = sessions.get(uid)
         if d and d["step"] == "photo":
-            await show_confirm(uid)
+            if d["kind"] == "trade":
+                d["step"] = "photo_done"
+                await trade_next(uid)
+            else:
+                await show_confirm(uid)
 
     elif data == "form:send":
         await submit(uid)
@@ -556,6 +691,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         d = sessions.get(uid)
         if d and d["kind"] == "reply":
             await start_reply(uid, d["reply_to"])
+        elif d and d["kind"] == "trade":
+            await start_trade(uid, q.from_user.username)
         else:
             await start_report(uid)
 
@@ -575,6 +712,33 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     step = d["step"]
+
+    if step == "trade_type":
+        await say(uid, "Выбери тип кнопкой 👆", kb(
+            [btn("🔄 Трейд", "trade:trade")],
+            [btn("💰 Продам", "trade:sell"), btn("🛒 Куплю", "trade:buy")],
+            CANCEL_ROW,
+        ))
+        return
+
+    if step == "contact":
+        if len(text) > 100:
+            await say(uid, "❌ Слишком длинно. Напиши коротко, например ник в Roblox.", kb(CANCEL_ROW))
+            return
+        d["contact"] = escape(text)
+        await show_confirm(uid)
+        return
+
+    if d["kind"] == "trade" and step == "description":
+        if len(text) > MAX_TEXT:
+            await say(uid, f"❌ Слишком длинно: {len(text)}/{MAX_TEXT} символов. Сократи.", kb(CANCEL_ROW))
+            return
+        if len(text) < 3:
+            await say(uid, "❌ Напиши подробнее, что отдаёшь/продаёшь.", kb(CANCEL_ROW))
+            return
+        d["text"] = text
+        await trade_next(uid)
+        return
 
     if step == "username":
         name = text.lstrip("@").strip()
@@ -656,6 +820,24 @@ async def on_private_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if caption:
             d["text"] = caption
         await show_confirm(uid)
+        return
+
+    if d["kind"] == "trade":
+        if d["step"] == "trade_type":
+            await say(uid, "Сначала выбери тип кнопкой 👆")
+            return
+        if d["step"] not in ("description", "photo", "confirm"):
+            await say(uid, "Сейчас нужен текст 🙂", kb(CANCEL_ROW))
+            return
+        d["photo"] = photo
+        if caption and len(caption) >= 3:
+            d["text"] = caption
+        if not d["text"]:
+            d["step"] = "description"
+            await say(uid, "📸 Скрин сохранил! Теперь напиши, что отдаёшь/продаёшь.", kb(CANCEL_ROW))
+            return
+        d["step"] = "photo_done"
+        await trade_next(uid)
         return
 
     if d["step"] == "username":
@@ -798,7 +980,9 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "⚙️ <b>Статус</b>\n\n"
         f"Группа модерации: <code>{ADMIN_CHAT_ID or 'не задана'}</code>\n"
         f"Канал: {escape(ch.title) if ch else 'не задан'}\n"
-        f"Ссылка на форму: {deep_link('report')}",
+        f"Группа трейдов: {escape(str(TRADE_CHAT_ID))}\n"
+        f"Ссылка на форму: {deep_link('report')}\n"
+        f"Ссылка на трейд: {deep_link('trade')}",
         parse_mode=ParseMode.HTML,
         link_preview_options=NO_PREVIEW,
     )
@@ -815,6 +999,7 @@ GROUPS = filters.ChatType.GROUPS
 
 tg.add_handler(CommandHandler("start", cmd_start, filters=PRIVATE))
 tg.add_handler(CommandHandler("report", cmd_report, filters=PRIVATE))
+tg.add_handler(CommandHandler("trade", cmd_trade, filters=PRIVATE))
 tg.add_handler(CommandHandler("cancel", cmd_cancel, filters=PRIVATE))
 tg.add_handler(CommandHandler("setup", cmd_setup, filters=GROUPS))
 tg.add_handler(CommandHandler("setchannel", cmd_setchannel, filters=GROUPS))
@@ -832,6 +1017,7 @@ async def setup_bot_profile():
         await tg.bot.set_my_commands(
             [
                 BotCommand("report", "Написать анонимно"),
+                BotCommand("trade", "Трейд / Продажа"),
                 BotCommand("cancel", "Отменить"),
             ],
             scope=BotCommandScopeAllPrivateChats(),
