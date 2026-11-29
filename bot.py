@@ -73,8 +73,11 @@ MAX_PHOTOS = 4          # сколько скринов можно прикре�
 ALBUM_TAG = "https://t.me/s/album?ids="   # служебная ссылка: хранит ID скринов в заявке
 # VIP-пост за звёзды: публикуется сразу и N минут остаётся последним в канале —
 # остальные одобренные посты ждут в очереди.
-VIP_PRICE = 50                            # цена в Telegram Stars
-VIP_MINUTES = 15                          # сколько минут VIP-пост «держит» канал
+# kind -> (цена в звёздах, сколько минут пост «держит» главную подслушку)
+VIP_PLANS = {
+    "report": (25, 15),   # обычный анонимный пост
+    "trade": (50, 20),    # трейд/продажа — уходит ещё и в главную подслушку
+}
 PAID_TAG = "https://t.me/s/paid?c="       # служебная ссылка: ID оплаты в заявке
 CHANNEL_SIZE = "1000+"                    # сколько подписчиков писать в описании VIP
 SUPPORT_CONTACT = "@haatching"            # куда писать по вопросам оплаты (/paysupport)
@@ -261,6 +264,8 @@ def reply_body(d):
 
 def trade_body(d):
     body = TRADE_TYPES.get(d["ttype"], TRADE_TYPES["trade"])
+    if d.get("vip"):
+        body = "⭐ <b>VIP</b> · " + body
     if d["text"]:
         body += f"\n\n<blockquote>{escape(d['text'])}</blockquote>"
     if d["contact"]:
@@ -420,28 +425,67 @@ async def show_confirm(uid):
 
 def confirm_kb(d):
     rows = [[btn("✅ Отправить", "form:send")]]
-    if d["kind"] == "report":
-        rows.append([btn(f"⭐ VIP за {VIP_PRICE} ⭐ — {VIP_MINUTES} мин на вершине", "form:vip")])
+    plan = VIP_PLANS.get(d["kind"])
+    if plan:
+        price, mins = plan
+        label = (f"⭐ VIP за {price} ⭐ — {mins} мин на вершине" if d["kind"] == "report"
+                 else f"⭐ В главную подслушку за {price} ⭐ — {mins} мин")
+        rows.append([btn(label, "form:vip")])
         rows.append([btn("❓ Что такое VIP", "form:vipinfo")])
     rows.append([btn("✏️ Заново", "form:restart"), btn("❌ Отмена", "form:cancel")])
     return InlineKeyboardMarkup(rows)
 
 
+def vip_info_text(kind):
+    price, mins = VIP_PLANS[kind]
+    if kind == "trade":
+        return (
+            "⭐ <b>VIP-трейд</b>\n\n"
+            f"📢 Твой трейд уйдёт не только в группу трейдов, но и в "
+            f"<b>главную подслушку Blade Ball — {CHANNEL_SIZE} участников</b>.\n"
+            f"⏱ После проверки он выходит <b>сразу</b> и <b>{mins} минут</b> "
+            "остаётся последним в канале — другие посты ждут.\n"
+            "🏷 Пост отмечен значком «⭐ VIP».\n"
+            f"↩️ Если модератор отклонит — {price} ⭐ вернутся автоматически.\n\n"
+            f"Цена: <b>{price} ⭐</b>"
+        )
+    return (
+        "⭐ <b>VIP-пост</b>\n\n"
+        f"📢 Пост уйдёт в <b>главную подслушку Blade Ball</b> — "
+        f"<b>{CHANNEL_SIZE} участников</b>.\n"
+        f"⏱ После проверки он выходит <b>сразу</b> и <b>{mins} минут</b> "
+        "остаётся последним в канале — другие посты ждут, пока его все прочитают.\n"
+        "🏷 Пост отмечен значком «⭐ VIP-ПОСТ».\n"
+        "🕶 Всё так же анонимно.\n"
+        f"↩️ Если модератор отклонит — {price} ⭐ вернутся автоматически.\n\n"
+        f"Цена: <b>{price} ⭐</b>"
+    )
+
+
 async def send_vip_invoice(uid):
     d = sessions.get(uid)
-    if not d or d["step"] != "confirm" or d["kind"] != "report":
+    if not d or d["step"] != "confirm" or d["kind"] not in VIP_PLANS:
         return
+    price, mins = VIP_PLANS[d["kind"]]
+    if d["kind"] == "trade":
+        title, desc = "⭐ VIP-трейд", (
+            f"Трейд уйдёт в группу трейдов И в главную подслушку Blade Ball "
+            f"({CHANNEL_SIZE} участников) сразу после проверки, и {mins} минут будет "
+            "последним в канале. Отклонят — звёзды вернутся."
+        )
+    else:
+        title, desc = "⭐ VIP-пост", (
+            f"Твой пост уйдёт в главную подслушку Blade Ball ({CHANNEL_SIZE} участников) "
+            f"сразу после проверки и {mins} минут будет последним в канале — "
+            "остальные посты подождут. Отклонят — звёзды вернутся."
+        )
     await tg.bot.send_invoice(
         chat_id=uid,
-        title="⭐ VIP-пост",
-        description=(
-            f"Твой пост уйдёт в главную подслушку Blade Ball ({CHANNEL_SIZE} участников) "
-            f"сразу после проверки и {VIP_MINUTES} минут будет последним в канале — "
-            "остальные посты подождут. Отклонят — звёзды вернутся."
-        ),
-        payload=f"vip:{uid}:{int(time.time())}",
+        title=title,
+        description=desc,
+        payload=f"vip:{d['kind']}:{uid}:{int(time.time())}",
         currency="XTR",
-        prices=[LabeledPrice("VIP-пост", VIP_PRICE)],
+        prices=[LabeledPrice(title.replace("⭐ ", ""), price)],
     )
 
 
@@ -475,8 +519,12 @@ async def submit(uid, paid_charge=None):
 
     if paid_charge:
         d["vip"] = True
+        price, mins = VIP_PLANS[d["kind"]]
+        what = (f"VIP-трейд — оплачено {price} ⭐</b>\n➡️ Пойдёт в {TRADE_NAME} "
+                f"+ в главную подслушку ({mins} мин)" if d["kind"] == "trade"
+                else f"VIP-заявка — оплачено {price} ⭐</b> ({mins} мин)")
         header = (
-            f"⭐ <b>VIP-заявка — оплачено {VIP_PRICE} ⭐</b>\n"
+            f"⭐ <b>{what}\n"
             f"<a href=\"{PAID_TAG}{quote(paid_charge, safe='')}\">💳 ID оплаты</a> · "
             "при отклонении звёзды вернутся автоматически"
         )
@@ -530,7 +578,7 @@ async def submit(uid, paid_charge=None):
         await say(
             uid,
             "⭐ <b>Оплата прошла! VIP-заявка отправлена на проверку.</b>\n\n"
-            "Как только модератор её одобрит — пост выйдет в канал. "
+            "Как только модератор её одобрит — пост выйдет в главную подслушку. "
             "Если отклонят — звёзды вернутся.",
             main_menu(),
         )
@@ -545,8 +593,9 @@ async def submit(uid, paid_charge=None):
 
 # ─────────────────────────── МОДЕРАЦИЯ ───────────────────────────
 
-async def publish(src, reply_to, trade=False):
-    target = TRADE_CHAT_ID if trade else CHANNEL_ID
+async def publish(src, reply_to, trade=False, to_main=False):
+    # trade=True → оформление трейда; to_main=True → всё равно в главную подслушку.
+    target = CHANNEL_ID if (to_main or not trade) else TRADE_CHAT_ID
     html = src.caption_html if src.photo else src.text_html
     body = html.split(f"{SEP}\n\n", 1)[-1]
     rp = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True) if reply_to else None
@@ -638,11 +687,10 @@ def channel_busy():
     return time.time() < quiet_until or bool(post_queue)
 
 
-def eta_minutes(paid):
+def eta_minutes():
     # Примерно через сколько минут выйдет пост, если встанет в очередь сейчас.
     wait = max(quiet_until - time.time(), 0)
-    paid_ahead = sum(1 for it in post_queue if it["paid"])
-    wait += paid_ahead * VIP_MINUTES * 60
+    wait += sum(it["minutes"] for it in post_queue if it["paid"]) * 60
     return max(1, int(wait // 60) + 1)
 
 
@@ -655,27 +703,37 @@ def enqueue(item):
         post_queue.append(item)
 
 
-async def finish_publish(msg, post, who, uid, trade, paid):
+async def finish_publish(msg, post, who, uid, trade, paid, minutes, extra_link=None):
     global quiet_until
-    if paid and not trade:
-        quiet_until = time.time() + VIP_MINUTES * 60
+    main_post = paid or not trade   # пост попал в главную подслушку
+    if paid:
+        quiet_until = time.time() + minutes * 60
     link = message_link(post.chat, post.message_id)
+    rows = [[InlineKeyboardButton(f"✅ Опубликовал(а) {who}", url=link)]]
+    if extra_link:
+        rows.append([InlineKeyboardButton("💰 В группе трейдов", url=extra_link)])
     try:
-        await msg.edit_reply_markup(InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"✅ Опубликовал(а) {who}", url=link)]
-        ]))
+        await msg.edit_reply_markup(InlineKeyboardMarkup(rows))
     except TelegramError:
         pass
-    if uid:
-        if trade:
-            text = "✅ <b>Твой трейд опубликован!</b>"
-        elif paid:
-            text = (f"⭐ <b>Твой VIP-пост опубликован!</b>\n\n"
-                    f"Его видит главная подслушка — {CHANNEL_SIZE} участников. "
-                    f"{VIP_MINUTES} минут он будет последним в канале.")
-        else:
-            text = "✅ <b>Твоя заявка опубликована!</b>"
-        await notify(uid, text, InlineKeyboardMarkup([[InlineKeyboardButton("👀 Посмотреть", url=link)]]))
+    if not uid:
+        return
+    if paid and trade:
+        text = (f"⭐ <b>Твой VIP-трейд опубликован!</b>\n\n"
+                f"Он в группе трейдов и в главной подслушке — {CHANNEL_SIZE} участников. "
+                f"{minutes} минут он будет последним в канале.")
+    elif trade:
+        text = "✅ <b>Твой трейд опубликован!</b>"
+    elif paid:
+        text = (f"⭐ <b>Твой VIP-пост опубликован!</b>\n\n"
+                f"Его видит главная подслушка — {CHANNEL_SIZE} участников. "
+                f"{minutes} минут он будет последним в канале.")
+    else:
+        text = "✅ <b>Твоя заявка опубликована!</b>"
+    buttons = [[InlineKeyboardButton("👀 Посмотреть", url=link)]]
+    if extra_link:
+        buttons.append([InlineKeyboardButton("💰 В группе трейдов", url=extra_link)])
+    await notify(uid, text, InlineKeyboardMarkup(buttons))
 
 
 async def queue_worker():
@@ -686,8 +744,10 @@ async def queue_worker():
             continue
         item = post_queue.pop(0)
         try:
-            post = await publish(item["msg"], item["reply_to"])
-            await finish_publish(item["msg"], post, item["who"], item["uid"], False, item["paid"])
+            post = await publish(item["msg"], item["reply_to"], item["trade"], to_main=True)
+            await finish_publish(item["msg"], post, item["who"], item["uid"],
+                                 item["trade"], item["paid"], item["minutes"],
+                                 item.get("extra_link"))
         except Exception:
             log.exception("Не удалось опубликовать пост из очереди")
 
@@ -709,43 +769,64 @@ async def moderate(q, action, reply_to, token, trade=False):
         uid = open_uid(token)
         charge = find_tag(msg, PAID_TAG)
         paid = bool(charge)
+        price, minutes = VIP_PLANS["trade" if trade else "report"]
+        goes_main = paid or not trade     # этот пост должен выйти в главную подслушку
 
         if action in ("ok", "now"):
             if not (TRADE_CHAT_ID if trade else CHANNEL_ID):
                 await q.answer("Куда публиковать — не настроено.", show_alert=True)
                 return
 
+            extra_link = None
             # «Опубликовать сейчас» для поста из очереди — убираем его из очереди.
             if action == "now":
+                for it in post_queue:
+                    if (it["msg"].chat.id, it["msg"].message_id) == key:
+                        extra_link = it.get("extra_link")
                 post_queue[:] = [it for it in post_queue
                                  if (it["msg"].chat.id, it["msg"].message_id) != key]
 
-            # Пока идёт VIP-окно — пост в канал встаёт в очередь.
-            if action == "ok" and not trade and channel_busy():
-                mins = eta_minutes(paid)
-                enqueue({"msg": msg, "reply_to": reply_to, "uid": uid, "who": who, "paid": paid})
-                rt = reply_to or 0
-                await msg.edit_reply_markup(kb([
-                    btn(f"⏳ В очереди ({who}) · опубликовать сейчас", f"mod:now:{rt}:{token}")
-                ]))
+            # VIP-трейд: сначала сразу кидаем его в группу трейдов.
+            if action == "ok" and trade and paid:
+                try:
+                    tpost = await publish(msg, 0, trade=True)
+                    extra_link = message_link(tpost.chat, tpost.message_id)
+                except TelegramError as e:
+                    log.exception("Ошибка публикации в группу трейдов")
+                    await q.answer(f"Ошибка публикации: {e.message}", show_alert=True)
+                    return
+
+            # Пока идёт VIP-окно — пост в главную подслушку встаёт в очередь.
+            if action == "ok" and goes_main and channel_busy():
+                mins = eta_minutes()
+                enqueue({"msg": msg, "reply_to": reply_to, "uid": uid, "who": who,
+                         "paid": paid, "trade": trade, "minutes": minutes,
+                         "extra_link": extra_link})
+                rt = "t" if trade else (reply_to or 0)
+                rows = [[btn(f"⏳ В очереди ({who}) · опубликовать сейчас", f"mod:now:{rt}:{token}")]]
+                if extra_link:
+                    rows.append([InlineKeyboardButton("💰 Уже в группе трейдов", url=extra_link)])
+                await msg.edit_reply_markup(InlineKeyboardMarkup(rows))
                 await q.answer(f"Сейчас идёт VIP — пост выйдет примерно через {mins} мин.")
                 if uid:
+                    first = ("✅ <b>Твой трейд уже в группе трейдов!</b>\n\n"
+                             "В главную подслушку" if extra_link
+                             else "✅ <b>Твоя заявка принята!</b>\n\nВ канал")
                     await notify(
                         uid,
-                        "✅ <b>Твоя заявка принята!</b>\n\n"
-                        "Сейчас в канале VIP-пост, поэтому твой будет опубликован "
-                        f"примерно через {mins} мин. Я напишу, когда он выйдет.",
+                        f"{first} он выйдет примерно через {mins} мин — "
+                        "сейчас там другой VIP-пост. Я напишу, когда он выйдет.",
                     )
                 return
 
             try:
-                post = await publish(msg, reply_to, trade)
+                post = await publish(msg, reply_to, trade, to_main=goes_main)
             except TelegramError as e:
                 log.exception("Ошибка публикации")
                 await q.answer(f"Ошибка публикации: {e.message}", show_alert=True)
                 return
 
-            await finish_publish(msg, post, who, uid, trade, paid)
+            await finish_publish(msg, post, who, uid, trade, paid, minutes, extra_link)
             await q.answer("Опубликовано ✅")
 
         elif action == "no":
@@ -774,7 +855,7 @@ async def moderate(q, action, reply_to, token, trade=False):
                             "Проверь, что указан правильный ник и подробно описано, что случилось, "
                             "и попробуй ещё раз.")
                 if refunded:
-                    text += f"\n\n⭐ {VIP_PRICE} звёзд возвращены тебе."
+                    text += f"\n\n⭐ {price} звёзд возвращены тебе."
                 await notify(uid, text, main_menu())
         else:
             await q.answer()
@@ -876,9 +957,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"3. По желанию — до {MAX_PHOTOS} скриншотов\n"
             "4. Заявку проверяет модератор\n"
             "5. Если одобрят — она появится в канале\n\n"
-            f"⭐ <b>VIP-пост</b> — за {VIP_PRICE} звёзд твой пост уйдёт в главную подслушку "
-            f"({CHANNEL_SIZE} участников) сразу после проверки и {VIP_MINUTES} минут "
-            "будет последним в канале. "
+            f"⭐ <b>VIP-пост</b> — за {VIP_PLANS['report'][0]} звёзд твой пост уйдёт в главную "
+            f"подслушку ({CHANNEL_SIZE} участников) сразу после проверки и "
+            f"{VIP_PLANS['report'][1]} минут будет последним в канале.\n"
+            f"⭐ <b>VIP-трейд</b> — за {VIP_PLANS['trade'][0]} звёзд трейд уйдёт ещё и в главную "
+            f"подслушку на {VIP_PLANS['trade'][1]} минут.\n"
             "Отклонят — звёзды вернутся.\n\n"
             "💰 <b>Трейд / Продажа</b> — выбираешь тип, описываешь предмет, "
             "по желанию скрин. После проверки пост выйдет в группе трейдов "
@@ -916,18 +999,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_vip_invoice(uid)
 
     elif data == "form:vipinfo":
-        await say(
-            uid,
-            "⭐ <b>VIP-пост</b>\n\n"
-            f"📢 Пост уйдёт в <b>главную подслушку Blade Ball</b> — "
-            f"<b>{CHANNEL_SIZE} участников</b>.\n"
-            f"⏱ После проверки он выходит <b>сразу</b> и <b>{VIP_MINUTES} минут</b> "
-            "остаётся последним в канале — другие посты ждут, пока его все прочитают.\n"
-            "🏷 Пост отмечен значком «⭐ VIP-ПОСТ».\n"
-            "🕶 Всё так же анонимно.\n"
-            f"↩️ Если модератор отклонит — {VIP_PRICE} ⭐ вернутся автоматически.\n\n"
-            f"Цена: <b>{VIP_PRICE} ⭐</b>",
-        )
+        d = sessions.get(uid)
+        await say(uid, vip_info_text(d["kind"] if d and d["kind"] in VIP_PLANS else "report"))
 
     elif data == "form:restart":
         d = sessions.get(uid)
@@ -1143,11 +1216,14 @@ async def on_precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.pre_checkout_query
     uid = q.from_user.id
     d = sessions.get(uid)
+    parts = q.invoice_payload.split(":")
+    kind = parts[1] if len(parts) == 4 else None
     ok = (
-        q.invoice_payload.startswith(f"vip:{uid}:")
+        kind in VIP_PLANS
+        and parts[0] == "vip" and parts[2] == str(uid)
         and q.currency == "XTR"
-        and q.total_amount == VIP_PRICE
-        and d is not None and d["step"] == "confirm" and d["kind"] == "report"
+        and q.total_amount == VIP_PLANS[kind][0]
+        and d is not None and d["step"] == "confirm" and d["kind"] == kind
     )
     if ok:
         await q.answer(ok=True)
@@ -1176,7 +1252,10 @@ async def cmd_paysupport(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await say(
         update.effective_user.id,
         "💳 <b>Поддержка по оплате</b>\n\n"
-        f"⭐ VIP-пост стоит {VIP_PRICE} звёзд. Если модератор отклоняет VIP-пост, "
+        f"⭐ VIP-пост — {VIP_PLANS['report'][0]} звёзд ({VIP_PLANS['report'][1]} мин).\n"
+        f"⭐ VIP-трейд в главную подслушку — {VIP_PLANS['trade'][0]} звёзд "
+        f"({VIP_PLANS['trade'][1]} мин).\n\n"
+        "Если модератор отклоняет VIP, "
         "звёзды возвращаются автоматически.\n\n"
         f"Если что-то пошло не так — напиши {SUPPORT_CONTACT}.",
     )
